@@ -29,40 +29,43 @@ def args_p(p):
     args = p['args']
     return args is not None and len(args) > 0
 
-def generate_and_directives(body, directives):
+def generate_guarded_body(body, include_arches, include_caps, exclude_directives):
     if body is None or body == "":
         return
-    i = 0
-    for d in directives:
-        print("#%sifndef %s" % (" " * i, d.upper()))
-        i = i + 1
-    print(body)
-    for d in directives:
-        i = i - 1
-        print("#%sendif" % (" " * i))
-    print()
 
-def generate_or_directives(body, directives, exclude_directives):
-    if body is None or body == "":
-        return
+    def emit_nested_ifdefs(content, directives, indent):
+        for d in directives:
+            print("#%sifdef %s" % (" " * indent, d.upper()))
+            indent += 1
+        print(content)
+        for _ in directives:
+            indent -= 1
+            print("#%sendif" % (" " * indent))
 
     i = 0
     for d in exclude_directives:
         print("#%sifndef %s" % (" " * i, d.upper()))
-        i = i + 1
-    for d in directives:
-        print("#%sifdef %s" % (" " * i, d.upper()))
+        i += 1
+
+    if include_arches:
+        for arch in include_arches:
+            print("#%sifdef %s" % (" " * i, arch.upper()))
+            emit_nested_ifdefs(body, include_caps, i + 1)
+            print("#%sendif" % (" " * i))
+    elif include_caps:
+        emit_nested_ifdefs(body, include_caps, i)
+    else:
         print(body)
-        print("#%sendif" % (" " * i))
-    for d in exclude_directives:
-        i = i - 1
+
+    for _ in exclude_directives:
+        i -= 1
         print("#%sendif" % (" " * i))
     print()
 
 def generate_condition(c):
     argument = "$arg%s" % c['index']
     value = c['value']
-    valueTwo = c['valueTwo']
+    valueTwo = c.get('valueTwo', 0)
 
     if c['op'] == 'SCMP_CMP_MASKED_EQ':
         return "%s & %s == %s" % (argument, value, valueTwo)
@@ -84,50 +87,55 @@ def generate_condition(c):
 def generate_from(policy):
     termination_statement = None
     if 'defaultAction' in policy:
-        termination_statement = "=> %s;" % convert_action(policy['defaultAction'], "EPERM")
+        default_errno = "EPERM"
+        if 'defaultErrnoRet' in policy and policy['defaultErrnoRet'] is not None:
+            default_errno = policy['defaultErrnoRet']
+        elif 'defaultErrno' in policy and policy['defaultErrno']:
+            default_errno = policy['defaultErrno']
+        termination_statement = "=> %s;" % convert_action(policy['defaultAction'], default_errno)
 
     if 'syscalls' in policy:
         for i in policy['syscalls']:
             body = ""
 
             errno = "EPERM"
-            if 'errnoRet' in i:
+            if 'errnoRet' in i and i['errnoRet'] is not None:
                 errno = i['errnoRet']
+            elif 'errno' in i and i['errno']:
+                errno = i['errno']
             action = convert_action(i['action'], errno)
 
             if args_p(i):
+                rules = []
                 for name in i['names']:
-                    syscall_condition = ["$syscall == @%s" %name]
+                    syscall_condition = ["$syscall == @%s" % name]
                     conditions = [generate_condition(a) for a in i['args']]
                     joined_conditions = " && ".join(syscall_condition + conditions)
-                    body = "%s => %s;" % (joined_conditions, action)
+                    rules.append("%s => %s;" % (joined_conditions, action))
+                body = "\n".join(rules)
             else:
                 if len(i['names']) > 1:
-                    syscalls = ", ".join(["@%s" % i for i in i['names']])
+                    syscalls = ", ".join(["@%s" % n for n in i['names']])
                     body = body + "$syscall in (%s) => %s;" % (syscalls, action)
                 else:
                     body = "$syscall == @%s => %s;" % (i['names'][0], action)
             
-            has_includes = 'includes' in i and len(i['includes']) > 0
-            has_excludes = 'excludes' in i and len(i['excludes']) > 0
+            includes = i.get('includes') or {}
+            excludes = i.get('excludes') or {}
 
-            if not has_includes and not has_excludes:
-                print(body)
+            include_arches = ["ARCH_%s" % a for a in (includes.get('arches') or [])]
+            include_caps = list(includes.get('caps') or [])
 
             exclude_directives = []
-            if 'arches' in i['excludes']:
-                exclude_directives = exclude_directives + ["ARCH_%s" % i for i in i['excludes']['arches']]
-            if 'caps' in i['excludes']:
-                exclude_directives = exclude_directives + i['excludes']['caps']
+            if excludes.get('arches'):
+                exclude_directives = exclude_directives + ["ARCH_%s" % a for a in excludes['arches']]
+            if excludes.get('caps'):
+                exclude_directives = exclude_directives + list(excludes['caps'])
 
-            if has_includes:
-                if 'arches' in i['includes']:
-                    directives = ["ARCH_%s" % i for i in i['includes']['arches']]
-                    generate_or_directives(body, directives, exclude_directives)
-                if 'caps' in i['includes']:
-                    generate_or_directives(body, i['includes']['caps'], exclude_directives)
-            elif has_excludes:
-                generate_and_directives(body, exclude_directives)
+            if not include_arches and not include_caps and not exclude_directives:
+                print(body)
+            else:
+                generate_guarded_body(body, include_arches, include_caps, exclude_directives)
 
 
     if termination_statement is not None:
