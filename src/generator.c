@@ -42,7 +42,11 @@
 
 #define STREQ(a, b) (strcmp (a, b) == 0)
 
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+#define syscall_arg(_n) (offsetof (struct seccomp_data, args[_n]) + 4)
+#else
 #define syscall_arg(_n) (offsetof (struct seccomp_data, args[_n]))
+#endif
 #define syscall_nr (offsetof (struct seccomp_data, nr))
 #define syscall_arch (offsetof (struct seccomp_data, arch))
 
@@ -406,7 +410,12 @@ generate_action (struct easy_seccomp_ctx_s *ctx, struct action_s *a)
       int e = get_errno (ctx, a);
       if (e < 0)
         return e;
-      emit_stmt (ctx, BPF_RET | BPF_K, SECCOMP_RET_ERRNO | e);
+      if ((unsigned int) e > SECCOMP_RET_DATA)
+        {
+          easy_seccomp_set_error (ctx, "errno value `%d` out of range", e);
+          return -1;
+        }
+      emit_stmt (ctx, BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (e & SECCOMP_RET_DATA));
     }
 #endif
 #ifdef SECCOMP_RET_TRACE
@@ -415,7 +424,12 @@ generate_action (struct easy_seccomp_ctx_s *ctx, struct action_s *a)
       int e = get_errno (ctx, a);
       if (e < 0)
         return e;
-      emit_stmt (ctx, BPF_RET | BPF_K, SECCOMP_RET_TRACE | e);
+      if ((unsigned int) e > SECCOMP_RET_DATA)
+        {
+          easy_seccomp_set_error (ctx, "trace value `%d` out of range", e);
+          return -1;
+        }
+      emit_stmt (ctx, BPF_RET | BPF_K, SECCOMP_RET_TRACE | (e & SECCOMP_RET_DATA));
     }
 #endif
   else
@@ -619,7 +633,7 @@ generate_simple_condition (struct easy_seccomp_ctx_s *ctx, struct condition_s *c
   if (multiplexed_syscall_p (variable, value))
     {
       multiplexed_syscall_ignored_warning (ctx, c->value);
-      return 0;
+      return 1;
     }
 
   ret = emit_load (ctx, variable);
@@ -706,6 +720,29 @@ generate_and_condition_action (struct easy_seccomp_ctx_s *ctx, struct condition_
           return -1;
         }
       conditions_jmp[i] = conditions_jmp[i + 1] + length_op;
+    }
+
+  /* Check for multiplexed/unavailable syscalls before emitting any BPF
+     instructions so precomputed jump offsets remain valid and the action
+     is not emitted unconditionally.  */
+  for (i = 0; i < total; i++)
+    {
+      if (conditions[i]->type != TYPE_MASKED_EQ)
+        {
+          int var = load_variable (ctx, conditions[i]->name);
+          int val;
+
+          if (var < 0)
+            return var;
+          ret = read_value (ctx, conditions[i]->value, var, &val);
+          if (ret < 0)
+            return ret;
+          if (multiplexed_syscall_p (var, val))
+            {
+              multiplexed_syscall_ignored_warning (ctx, conditions[i]->value);
+              return 0;
+            }
+        }
     }
 
   for (i = 0; i < total; i++)
@@ -930,6 +967,8 @@ generate_condition_and_action (struct easy_seccomp_ctx_s *ctx, struct condition_
       ret = generate_simple_condition (ctx, c, 1);
       if (ret < 0)
         return ret;
+      if (ret > 0)
+        break;
 
       ret = generate_action (ctx, a);
       if (ret < 0)
